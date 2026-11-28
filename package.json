@@ -1,9 +1,9 @@
 {
-  "name": "two-color-weave-planner",
+  "name": "seam-repair-planner",
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "双色平织挂线图：录入格图与浮线上限，求解挂线最少方案并逐行登记实挂",
+  "description": "样布接缝返修：登记两排针位与原缝法，求拆组数最少的连续接缝段重缝方案",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

@@ -1,140 +1,151 @@
 /**
- * 双色平织挂线图 —— 纯领域模型
+ * 样布接缝返修 —— 纯领域模型
  *
- * 约定：
- * - 颜色用 0 / 1 表示两种色线。
- * - 列从 0 开始计数，界面显示时 +1。
- * - 某色线在本行相邻两次出现的针之间形成浮线；浮线可在中间任一异色针背面挂住，
- *   该异色针的列号称为“挂点”。
- * - 浮线长度按“跨过的未挂针数”计：两个相邻挂点（或色针与挂点）列号差 - 1。
+ * 接缝由长边、短边两排针位缝合而成：
+ * - 每个缝组短边恰好消耗 1 针；长边消耗 1 针（单针组）或相邻 2 针（并针组）。
+ * - 两排针都要被恰好覆盖：若长边 L 针、短边 S 针，则 S ≤ L ≤ 2S。
+ * - 合规缝法：组内所有针同色；并针组（三针一组）的三针都不能实挂（压住挂线即违规）。
+ *
+ * 约定：列（针位序号）从 0 开始计数，界面展示时 +1。
  */
 
-export type Cell = 0 | 1;
-export type RowCells = Cell[];
-export type Grid = RowCells[];
+export type Color = 0 | 1;
 
-export const MAX_ROWS = 8;
-export const MAX_COLS = 10;
-
-/** 同色相邻两针构成的一段浮线；positions 恒为两个同色针列 */
-export interface Run {
-  color: Cell;
-  positions: number[];
+export interface Needle {
+  color: Color;
+  /** 是否实挂（背面有挂线） */
+  hung: boolean;
 }
 
-/** 一种本行挂法 */
-export interface RowOption {
-  /** 挂点列，升序 */
-  hooks: number[];
-  count: number;
+export type Edge = Needle[];
+
+/** 每组用长边的 1 针还是相邻 2 针 */
+export type GroupKind = 1 | 2;
+
+/** 一个缝组对两排针位的占用；单针组 longStart === longEnd */
+export interface NeedleGroup {
+  kind: GroupKind;
+  /** 短边针位序号 */
+  short: number;
+  /** 长边针位区间（含端点） */
+  longStart: number;
+  longEnd: number;
 }
 
-export interface RowModel {
-  rowIndex: number;
-  /** 全部浮线段：每种颜色相邻两针一段，各自独立挂线 */
-  runs: Run[];
-  /** 全部合法挂点列：落在某段浮线两个同色针之间的异色针列 */
-  legalHooks: number[];
-  /** 满足浮线上限的全部挂法，按（挂点数、字典序）升序 */
-  options: RowOption[];
+/** 织手登记的原缝法解析结果 */
+export type SeamGroup = NeedleGroup;
+
+export const MAX_NEEDLES = 16;
+
+export function createEdge(n: number, color: Color = 0): Edge {
+  return Array.from({ length: n }, () => ({ color, hung: false }));
 }
 
-export function createGrid(rows: number, cols: number): Grid {
-  return Array.from({ length: rows }, () => Array<Cell>(cols).fill(0));
+/** 用 "AAB" 这样的字符串造一排针，hungAt 为实挂针位序号 */
+export function edgeFromPattern(pattern: string, hungAt: number[] = []): Edge {
+  const hung = new Set(hungAt);
+  return [...pattern].map((ch, i) => ({
+    color: (ch === 'A' ? 0 : 1) as Color,
+    hung: hung.has(i),
+  }));
+}
+
+export interface ParsedSeam {
+  groups: SeamGroup[];
+  /** 是否两排都恰好填满（组数=短边针数且长边占用=长边针数） */
+  complete: boolean;
+  longUsed: number;
 }
 
 /**
- * 每种颜色的相邻两针各成一段浮线（两两配对）；
- * 相邻同色针之间没有异色针缺口，不形成浮线，跳过。
- * 段与段之间的挂线互不影响。
+ * 按织手录入的每组长边针数（1/2）解析原缝法。
+ * 超长部分（针数关系变化后可能出现）直接截断，complete 置 false。
  */
-export function runsOf(row: RowCells): Run[] {
-  const runs: Run[] = [];
-  for (const color of [0, 1] as const) {
-    let prev = -1;
-    row.forEach((cell, c) => {
-      if (cell === color) {
-        if (prev >= 0 && c - prev > 1) runs.push({ color, positions: [prev, c] });
-        prev = c;
-      }
+export function parseSeam(
+  kinds: GroupKind[],
+  longLen: number,
+  shortLen: number,
+): ParsedSeam {
+  const groups: SeamGroup[] = [];
+  let longCursor = 0;
+  for (let j = 0; j < kinds.length; j++) {
+    const kind = kinds[j];
+    if (j >= shortLen || longCursor + kind > longLen) break;
+    groups.push({
+      kind,
+      short: j,
+      longStart: longCursor,
+      longEnd: longCursor + kind - 1,
+    });
+    longCursor += kind;
+  }
+  return {
+    groups,
+    complete: groups.length === shortLen && longCursor === longLen,
+    longUsed: longCursor,
+  };
+}
+
+export type IssueReason = 'color' | 'hung';
+
+export interface GroupIssue {
+  groupIndex: number;
+  reasons: IssueReason[];
+}
+
+export interface SeamCheck {
+  complete: boolean;
+  /** complete 且没有任何问题组才算合规 */
+  valid: boolean;
+  issues: GroupIssue[];
+  badGroupIndexes: number[];
+}
+
+/** 单个缝组是否合规，返回违规原因列表（空数组即合规） */
+export function groupIssues(
+  long: Edge,
+  short: Edge,
+  group: NeedleGroup,
+): IssueReason[] {
+  const reasons: IssueReason[] = [];
+  const shortColor = short[group.short].color;
+  const sameColor =
+    long[group.longStart].color === shortColor &&
+    (group.kind === 1 || long[group.longEnd].color === shortColor);
+  if (!sameColor) reasons.push('color');
+
+  if (group.kind === 2) {
+    const anyHung =
+      long[group.longStart].hung ||
+      long[group.longEnd].hung ||
+      short[group.short].hung;
+    if (anyHung) reasons.push('hung');
+  }
+  return reasons;
+}
+
+/** 核对整条原缝；未填满时不做合规判定 */
+export function checkSeam(
+  long: Edge,
+  short: Edge,
+  parsed: ParsedSeam,
+): SeamCheck {
+  const issues: GroupIssue[] = [];
+  if (parsed.complete) {
+    parsed.groups.forEach((group, index) => {
+      const reasons = groupIssues(long, short, group);
+      if (reasons.length) issues.push({ groupIndex: index, reasons });
     });
   }
-  runs.sort((a, b) => a.positions[0] - b.positions[0]);
-  return runs;
+  return {
+    complete: parsed.complete,
+    valid: parsed.complete && issues.length === 0,
+    issues,
+    badGroupIndexes: issues.map((i) => i.groupIndex),
+  };
 }
 
-/** 枚举数组全部子集，元素保持原顺序 */
-function subsets<T>(items: T[]): T[][] {
-  const out: T[][] = [[]];
-  for (const item of items) {
-    const n = out.length;
-    for (let i = 0; i < n; i++) out.push([...out[i], item]);
-  }
-  return out;
-}
-
-/** 一段浮线在给定挂点下的切分；span = 跨过的未挂针数 */
-export function runSegments(run: Run, hooksInRun: number[]) {
-  const anchors = [run.positions[0], ...hooksInRun, run.positions[1]];
-  const segments: { from: number; to: number; span: number }[] = [];
-  for (let i = 0; i < anchors.length - 1; i++) {
-    segments.push({ from: anchors[i], to: anchors[i + 1], span: anchors[i + 1] - anchors[i] - 1 });
-  }
-  return segments;
-}
-
-function lexCompare(a: number[], b: number[]): number {
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return a.length - b.length;
-}
-
-/**
- * 构造单行模型：枚举合法挂点的全部子集（每行至多 10 针，挂点至多 8 个，
- * 子集至多 256 种），逐段校验浮线上限。
- */
-export function buildRowModel(rowIndex: number, row: RowCells, limit: number): RowModel {
-  const runs = runsOf(row);
-  const legalSet = new Set<number>();
-  for (const run of runs) {
-    const first = run.positions[0];
-    const last = run.positions[1];
-    for (let c = first + 1; c < last; c++) legalSet.add(c);
-  }
-  const legalHooks = [...legalSet].sort((a, b) => a - b);
-
-  const options: RowOption[] = [];
-  for (const subset of subsets(legalHooks)) {
-    let ok = true;
-    for (const run of runs) {
-      const first = run.positions[0];
-      const last = run.positions[1];
-      const hooksInRun = subset.filter((c) => c > first && c < last);
-      for (const seg of runSegments(run, hooksInRun)) {
-        if (seg.span > limit) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) break;
-    }
-    if (ok) options.push({ hooks: [...subset], count: subset.length });
-  }
-
-  options.sort((a, b) => a.count - b.count || lexCompare(a.hooks, b.hooks));
-  return { rowIndex, runs, legalHooks, options };
-}
-
-export function buildGridModels(grid: Grid, limit: number): RowModel[] {
-  return grid.map((row, r) => buildRowModel(r, row, limit));
-}
-
-/** 在行模型中查找与给定挂点完全一致的可行挂法 */
-export function findOption(model: RowModel, hooks: number[]): RowOption | undefined {
-  const target = [...hooks].sort((a, b) => a - b);
-  return model.options.find(
-    (o) => o.hooks.length === target.length && o.hooks.every((c, i) => c === target[i]),
-  );
+/** 针数关系是否允许成缝：短边针数 ≤ 长边针数 ≤ 2 × 短边针数 */
+export function lengthFeasible(longLen: number, shortLen: number): boolean {
+  return longLen >= shortLen && longLen <= 2 * shortLen;
 }

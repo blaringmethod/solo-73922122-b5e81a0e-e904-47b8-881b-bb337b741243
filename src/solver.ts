@@ -1,201 +1,266 @@
 /**
- * 挂线求解器
+ * 接缝返修求解器
  *
- * - 目标：全图挂线总数最少。
- * - 约束：相邻行不能在同列挂线。
- * - 从首行逐行登记实挂后，只为尚未织的行重新求解；实挂本身原样保留，仅做核对。
+ * - tileSegment：在给定连续针位区间内，按原列顺序重新配成合规缝组（动态规划）。
+ * - planRepair：找拆组数最少的连续接缝段；段外原缝照旧且合规，段内只用拆开的针重缝。
+ *
+ * 织手录入的原缝法（kinds）在整个过程中只读，不会被改写。
  */
 
-import { Cell, Grid, RowModel, RowOption, findOption, runSegments } from './model';
+import {
+  Edge,
+  GroupKind,
+  IssueReason,
+  NeedleGroup,
+  ParsedSeam,
+  SeamCheck,
+  checkSeam,
+  groupIssues,
+  lengthFeasible,
+  parseSeam,
+} from './model';
 
-export interface RowPlan {
-  rowIndex: number;
-  hooks: number[];
-  count: number;
+/** 段内重缝的一组配法（区间内的局部序号，调用方负责加偏移） */
+export interface TileGroup {
+  kind: GroupKind;
+  /** 段内第几个缝组（也等于短边局部针位序号） */
+  shortOffset: number;
+  longStartOffset: number;
+  longEndOffset: number;
 }
 
-export interface SolveResult {
+export interface TileResult {
   feasible: boolean;
-  /** 建议方案：不可行为 null */
-  plans: RowPlan[] | null;
-  totalHooks: number;
-  /** 不可行原因（可行时为 null） */
-  reason: string | null;
-  /** 首个无法满足相邻行异列约束的行号（0 起），用于界面提示 */
-  blockedAtRow: number | null;
-}
-
-/** 两个挂点集合是否同列相撞（相邻行异列约束） */
-export function conflicts(prevHooks: number[], hooks: number[]): boolean {
-  let i = 0;
-  let j = 0;
-  while (i < prevHooks.length && j < hooks.length) {
-    if (prevHooks[i] === hooks[j]) return true;
-    if (prevHooks[i] < hooks[j]) i++;
-    else j++;
-  }
-  return false;
-}
-
-interface DpNode {
-  option: RowOption;
-  total: number;
-  prevIndex: number; // 上一行状态索引，-1 表示首行
+  groups: TileGroup[];
 }
 
 /**
- * 对给定行模型序列做动态规划。
- * fixed[i] 非 null 时该行只能使用与该挂点集合一致的挂法（已登记实挂）。
+ * 区间 [longFrom, longTo]（含端点）的长边针与 [shortFrom, shortTo] 的短边针，
+ * 按原列顺序重缝。短边区间长度必须等于缝组数。
+ *
+ * DP：状态 (i, j) = 已消耗 j 根长边针、i 根短边针。
+ * 单针组优先（同为可行时结果确定）。
  */
-export function solve(models: RowModel[], fixed: (number[] | null)[]): SolveResult {
-  if (models.length === 0) {
-    return { feasible: true, plans: [], totalHooks: 0, reason: null, blockedAtRow: null };
+export function tileSegment(
+  long: Edge,
+  short: Edge,
+  longFrom: number,
+  longTo: number,
+  shortFrom: number,
+  shortTo: number,
+): TileResult {
+  const longLen = longTo - longFrom + 1;
+  const shortLen = shortTo - shortFrom + 1;
+  if (
+    longFrom < 0 ||
+    shortFrom < 0 ||
+    longTo >= long.length ||
+    shortTo >= short.length ||
+    longLen < 1 ||
+    shortLen < 1 ||
+    !lengthFeasible(longLen, shortLen)
+  ) {
+    return { feasible: false, groups: [] };
   }
 
-  // 每行：可选状态列表
-  const layers: DpNode[][] = [];
+  // back[i][j]：到达 (i,j) 时最后一组的针数；null 表示不可达
+  const back: (GroupKind | null)[][] = Array.from({ length: shortLen + 1 }, () =>
+    Array<GroupKind | null>(longLen + 1).fill(null),
+  );
+  const reachable = Array.from({ length: shortLen + 1 }, () =>
+    Array<boolean>(longLen + 1).fill(false),
+  );
+  reachable[0][0] = true;
 
-  for (let r = 0; r < models.length; r++) {
-    const model = models[r];
-    let candidates: RowOption[];
-    if (fixed[r]) {
-      const matched = findOption(model, fixed[r]!);
-      if (!matched) {
-        // 实挂本身违规（越界、挂点非法或超限），交由核对模块报错；此处视为无解。
-        return infeasible(r, `第 ${r + 1} 行实挂不满足浮线上限或含非法挂点，无法据此排后续行`);
-      }
-      candidates = [matched];
-    } else {
-      candidates = model.options;
-    }
+  for (let i = 0; i < shortLen; i++) {
+    for (let j = 0; j <= longLen; j++) {
+      if (!reachable[i][j]) continue;
+      const longIdx = longFrom + j;
+      const shortIdx = shortFrom + i;
 
-    const layer: DpNode[] = [];
-    if (r === 0) {
-      for (const option of candidates) {
-        layer.push({ option, total: option.count, prevIndex: -1 });
-      }
-    } else {
-      const prev = layers[r - 1];
-      for (const option of candidates) {
-        let best: DpNode | null = null;
-        for (let p = 0; p < prev.length; p++) {
-          const node = prev[p];
-          if (conflicts(node.option.hooks, option.hooks)) continue;
-          const total = node.total + option.count;
-          if (!best || total < best.total) {
-            best = { option, total, prevIndex: p };
-          }
+      // 单针组：长边 1 针 + 短边 1 针，同色即可，实挂不限制
+      if (j + 1 <= longLen && long[longIdx].color === short[shortIdx].color) {
+        if (!reachable[i + 1][j + 1]) {
+          reachable[i + 1][j + 1] = true;
+          back[i + 1][j + 1] = 1;
         }
-        if (best) layer.push(best);
       }
-      if (layer.length === 0) {
-        return infeasible(
-          r,
-          `第 ${r} 行与第 ${r + 1} 行无法同时满足“相邻行不同列挂线”，请调整已登记实挂或浮线上限`,
-        );
+
+      // 并针组：长边相邻 2 针 + 短边 1 针，三针同色且都没有实挂
+      if (j + 2 <= longLen) {
+        const nextLong = long[longIdx + 1];
+        const allSameColor =
+          long[longIdx].color === short[shortIdx].color &&
+          nextLong.color === short[shortIdx].color;
+        const noneHung =
+          !long[longIdx].hung && !nextLong.hung && !short[shortIdx].hung;
+        if (allSameColor && noneHung && !reachable[i + 1][j + 2]) {
+          reachable[i + 1][j + 2] = true;
+          back[i + 1][j + 2] = 2;
+        }
       }
     }
-    if (layer.length === 0) {
-      return infeasible(r, `第 ${r + 1} 行没有可行挂法`);
+  }
+
+  if (!reachable[shortLen][longLen]) return { feasible: false, groups: [] };
+
+  const groups: TileGroup[] = [];
+  let i = shortLen;
+  let j = longLen;
+  while (i > 0) {
+    const kind = back[i][j];
+    if (kind === null) return { feasible: false, groups: [] };
+    groups.unshift({
+      kind,
+      shortOffset: i - 1,
+      longStartOffset: j - kind,
+      longEndOffset: j - 1,
+    });
+    i -= 1;
+    j -= kind;
+  }
+  return { feasible: true, groups };
+}
+
+/** 返修方案中一组重缝配法（已换算为全局针位序号） */
+export interface RepairGroup extends NeedleGroup {}
+
+export type RepairStatus = 'compliant' | 'incomplete' | 'repairable' | 'nosolution';
+
+export interface RepairPlan {
+  status: RepairStatus;
+  /** 原缝核对结果 */
+  check: SeamCheck;
+  /** 拆掉的缝组区间（组序号，含端点）；无解/合规/未填满时为 null */
+  groupFrom: number | null;
+  groupTo: number | null;
+  /** 两边拆缝起止针位（1 起展示前的 0 起序号） */
+  longFrom: number | null;
+  longTo: number | null;
+  shortFrom: number | null;
+  shortTo: number | null;
+  removedGroups: number;
+  /** 段内重缝配法（全局针位序号） */
+  rework: RepairGroup[];
+  reason: string | null;
+}
+
+/**
+ * 最小拆段返修：
+ * 1. 原缝未填满 -> incomplete（无法核对、不给方案）；
+ * 2. 原缝合规 -> compliant，提示无需拆；
+ * 3. 否则按（拆组数、起点、终点）字典序枚举覆盖全部问题组的连续缝组段，
+ *    段内重缝成功即返回（因此拆组数最少）；
+ * 4. 整条重缝仍失败 -> nosolution，调用方撤下旧方案。
+ */
+export function planRepair(long: Edge, short: Edge, kinds: GroupKind[]): RepairPlan {
+  const parsed: ParsedSeam = parseSeam(kinds, long.length, short.length);
+  const check = checkSeam(long, short, parsed);
+
+  if (!check.complete) {
+    return noPlan(check, 'incomplete', '原缝法尚未填满两排针位，请先补全登记的缝法。');
+  }
+  if (check.valid) {
+    return {
+      status: 'compliant',
+      check,
+      groupFrom: null,
+      groupTo: null,
+      longFrom: null,
+      longTo: null,
+      shortFrom: null,
+      shortTo: null,
+      removedGroups: 0,
+      rework: [],
+      reason: null,
+    };
+  }
+
+  const total = parsed.groups.length;
+  const firstBad = check.badGroupIndexes[0];
+  const lastBad = check.badGroupIndexes[check.badGroupIndexes.length - 1];
+
+  // 拆组数从 1 到 total，起点从 0 起；保证窗口覆盖 [firstBad, lastBad]
+  for (let width = 1; width <= total; width++) {
+    const minStart = Math.max(0, lastBad - width + 1);
+    const maxStart = Math.min(firstBad, total - width);
+    for (let ga = minStart; ga <= maxStart; ga++) {
+      const gb = ga + width - 1;
+      const longFrom = parsed.groups[ga].longStart;
+      const longTo = parsed.groups[gb].longEnd;
+      const shortFrom = parsed.groups[ga].short;
+      const shortTo = parsed.groups[gb].short;
+
+      const tile = tileSegment(long, short, longFrom, longTo, shortFrom, shortTo);
+      if (!tile.feasible) continue;
+
+      const rework: RepairGroup[] = tile.groups.map((g) => ({
+        kind: g.kind,
+        short: shortFrom + g.shortOffset,
+        longStart: longFrom + g.longStartOffset,
+        longEnd: longFrom + g.longEndOffset,
+      }));
+
+      return {
+        status: 'repairable',
+        check,
+        groupFrom: ga,
+        groupTo: gb,
+        longFrom,
+        longTo,
+        shortFrom,
+        shortTo,
+        removedGroups: width,
+        rework,
+        reason: null,
+      };
     }
-    layers.push(layer);
   }
 
-  // 回溯：取总数最小的末行状态（candidate 本身按 count/字典序排序，
-  // 同总数时先加入者字典序更靠前）
-  const last = layers[layers.length - 1];
-  let bestIndex = 0;
-  for (let i = 1; i < last.length; i++) {
-    if (last[i].total < last[bestIndex].total) bestIndex = i;
-  }
+  return noPlan(
+    check,
+    'nosolution',
+    '整条接缝都无法重新配成合规缝法，已撤下旧返修方案；请更正色格或实挂后再算。',
+  );
+}
 
-  const plans: RowPlan[] = [];
-  let r = layers.length - 1;
-  let idx = bestIndex;
-  while (r >= 0) {
-    const node = layers[r][idx];
-    plans.unshift({ rowIndex: r, hooks: [...node.option.hooks], count: node.option.count });
-    idx = node.prevIndex;
-    r--;
-  }
-
+function noPlan(check: SeamCheck, status: RepairStatus, reason: string): RepairPlan {
   return {
-    feasible: true,
-    plans,
-    totalHooks: last[bestIndex].total,
-    reason: null,
-    blockedAtRow: null,
+    status,
+    check,
+    groupFrom: null,
+    groupTo: null,
+    longFrom: null,
+    longTo: null,
+    shortFrom: null,
+    shortTo: null,
+    removedGroups: 0,
+    rework: [],
+    reason,
   };
 }
 
-function infeasible(row: number, reason: string): SolveResult {
-  return { feasible: false, plans: null, totalHooks: 0, reason, blockedAtRow: row };
-}
-
-/** 核对单条实挂：挂点合法性、浮线是否超限 */
-export interface ActualRowIssue {
-  rowIndex: number;
-  illegalHooks: number[];
-  overLimitSpans: { color: Cell; from: number; to: number; span: number; limit: number }[];
-}
-
-export function checkActualRow(
-  model: RowModel,
-  actualHooks: number[],
-  limit: number,
-): ActualRowIssue {
-  const legal = new Set(model.legalHooks);
-  const illegalHooks = actualHooks.filter((c) => !legal.has(c));
-  const validHooks = actualHooks.filter((c) => legal.has(c));
-  const overLimitSpans: ActualRowIssue['overLimitSpans'] = [];
-
-  for (const run of model.runs) {
-    const first = run.positions[0];
-    const last = run.positions[1];
-    const hooksInRun = validHooks.filter((c) => c > first && c < last);
-    for (const seg of runSegments(run, hooksInRun)) {
-      if (seg.span > limit) {
-        overLimitSpans.push({ color: run.color, ...seg, limit });
-      }
-    }
-  }
-  return { rowIndex: model.rowIndex, illegalHooks, overLimitSpans };
-}
-
-export interface CheckResult {
-  issues: ActualRowIssue[];
-  hasErrors: boolean;
-  /** 相邻行同列挂线的位置 */
-  adjacencyConflicts: { rowIndex: number; column: number }[];
-}
-
-/** 按实挂核对整图：只检查、不改动实挂数据 */
-export function checkActual(
-  grid: Grid,
-  models: RowModel[],
-  actual: (number[] | null)[],
-  limit: number,
-): CheckResult {
-  const issues: ActualRowIssue[] = [];
-  const adjacencyConflicts: CheckResult['adjacencyConflicts'] = [];
-
-  actual.forEach((hooks, r) => {
-    if (!hooks) return;
-    const issue = checkActualRow(models[r], hooks, limit);
-    if (issue.illegalHooks.length || issue.overLimitSpans.length) issues.push(issue);
+/** 列出每个问题组的人话说明（界面横幅用） */
+export function describeIssue(
+  long: Edge,
+  short: Edge,
+  parsed: ParsedSeam,
+): { index: number; reasons: IssueReason[]; text: string }[] {
+  const check = checkSeam(long, short, parsed);
+  return check.issues.map((issue) => {
+    const group = parsed.groups[issue.groupIndex];
+    const parts: string[] = [];
+    if (issue.reasons.includes('color')) parts.push('组内异色');
+    if (issue.reasons.includes('hung')) parts.push('并针三针中有实挂（压住挂线）');
+    return {
+      index: issue.groupIndex,
+      reasons: issue.reasons,
+      text: `第 ${issue.groupIndex + 1} 组（长边 ${group.longStart + 1}${
+        group.kind === 2 ? `–${group.longEnd + 1}` : ''
+      } 针、短边 ${group.short + 1} 针）：${parts.join('、')}`,
+    };
   });
-
-  for (let r = 0; r + 1 < grid.length; r++) {
-    const a = actual[r];
-    const b = actual[r + 1];
-    if (!a || !b) continue;
-    const set = new Set(a);
-    for (const c of b) if (set.has(c)) adjacencyConflicts.push({ rowIndex: r + 1, column: c });
-  }
-
-  return {
-    issues,
-    adjacencyConflicts,
-    hasErrors: issues.length > 0 || adjacencyConflicts.length > 0,
-  };
 }
+
+/** 供测试/界面复用：直接核对某一组 */
+export { groupIssues };

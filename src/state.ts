@@ -1,36 +1,81 @@
 /**
  * 应用状态与派生计算
  *
- * 登记规则：从首行起逐行登记；已登记行的实挂照录不改，建议只为未织行重排。
+ * - 色格/实挂更正、针数调整后 derive() 立即重算返修方案。
+ * - 织手录入的原缝法（seamKinds）由 append/pop/clearSeam 显式维护，
+ *   任何重算都只读取、不覆写它。
  */
 
-import { Cell, Grid, MAX_COLS, MAX_ROWS, buildGridModels, createGrid } from './model';
-import { CheckResult, SolveResult, checkActual, solve } from './solver';
+import {
+  Color,
+  Edge,
+  GroupKind,
+  MAX_NEEDLES,
+  checkSeam,
+  createEdge,
+  edgeFromPattern,
+  lengthFeasible,
+  parseSeam,
+} from './model';
+import { RepairPlan, describeIssue, planRepair } from './solver';
 
 export interface AppState {
-  rows: number;
-  cols: number;
-  limit: number;
-  grid: Grid;
-  /** 已登记实挂：索引小于 registered 数的行有值；其余为 null */
-  actual: (number[] | null)[];
-  /** 登记前编辑中的挂点（每行一份草稿） */
-  drafts: number[][];
+  longLen: number;
+  shortLen: number;
+  long: Edge;
+  short: Edge;
+  /** 织手登记的原缝法：每组用长边 1 针还是 2 针 */
+  seamKinds: GroupKind[];
 }
 
-const STORAGE_KEY = 'two-color-weave-planner:v1';
+const STORAGE_KEY = 'seam-repair-planner:v1';
 
 export function defaultState(): AppState {
-  const rows = 4;
-  const cols = 6;
+  // 默认即一条合规原缝（无需拆）
+  const long = edgeFromPattern('AAABBB');
+  const short = edgeFromPattern('AABB');
   return {
-    rows,
-    cols,
-    limit: 1,
-    grid: createGrid(rows, cols),
-    actual: Array(rows).fill(null),
-    drafts: Array.from({ length: rows }, () => []),
+    longLen: 6,
+    shortLen: 4,
+    long,
+    short,
+    seamKinds: [2, 1, 2, 1],
   };
+}
+
+/** 演示一：局部返修（并针组压住挂线，拆 2 组即可重缝） */
+export function localRepairDemo(): AppState {
+  // 原缝 [2,1,2,1]：组 0 占长边 0–1，在第 1 针实挂 -> 并针三针有实挂，违规；
+  // 拆组 0–1 后可重缝为 [1,2]（单针优先），段外两组照旧合规。
+  const long = edgeFromPattern('AAABBB', [0]);
+  const short = edgeFromPattern('AABB');
+  return {
+    longLen: 6,
+    shortLen: 4,
+    long,
+    short,
+    seamKinds: [2, 1, 2, 1],
+  };
+}
+
+/** 演示二：短边末针为 B 而长边全 A，该针在任何重缝里都无法同色配对，整条无解 */
+export function noSolutionDemo(): AppState {
+  const state = localRepairDemo();
+  state.long = edgeFromPattern('AAAAAA', [0]);
+  state.short = edgeFromPattern('AAAB');
+  return state;
+}
+
+function isValidEdge(edge: unknown): edge is Edge {
+  return (
+    Array.isArray(edge) &&
+    edge.every(
+      (n) =>
+        n &&
+        (n.color === 0 || n.color === 1) &&
+        typeof n.hung === 'boolean',
+    )
+  );
 }
 
 export function loadState(): AppState {
@@ -40,18 +85,16 @@ export function loadState(): AppState {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as AppState;
     if (
-      typeof parsed.rows !== 'number' ||
-      typeof parsed.cols !== 'number' ||
-      typeof parsed.limit !== 'number' ||
-      !Array.isArray(parsed.grid) ||
-      !Array.isArray(parsed.actual) ||
-      !Array.isArray(parsed.drafts) ||
-      parsed.rows < 1 ||
-      parsed.rows > MAX_ROWS ||
-      parsed.cols < 1 ||
-      parsed.cols > MAX_COLS ||
-      parsed.grid.length !== parsed.rows ||
-      parsed.grid.some((r) => r.length !== parsed.cols)
+      typeof parsed.longLen !== 'number' ||
+      typeof parsed.shortLen !== 'number' ||
+      !isValidEdge(parsed.long) ||
+      !isValidEdge(parsed.short) ||
+      !Array.isArray(parsed.seamKinds) ||
+      parsed.seamKinds.some((k) => k !== 1 && k !== 2) ||
+      parsed.long.length !== parsed.longLen ||
+      parsed.short.length !== parsed.shortLen ||
+      parsed.longLen > MAX_NEEDLES ||
+      parsed.shortLen > MAX_NEEDLES
     ) {
       return fallback;
     }
@@ -65,79 +108,101 @@ export function saveState(state: AppState): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
-    // 隐私模式等场景下持久化失败不影响使用
+    // 隐私模式等持久化失败不影响使用
   }
 }
 
-export function resizeGrid(state: AppState, rows: number, cols: number): void {
-  const next = createGrid(rows, cols);
-  for (let r = 0; r < Math.min(rows, state.rows); r++) {
-    for (let c = 0; c < Math.min(cols, state.cols); c++) next[r][c] = state.grid[r][c];
+/** 调整针数：保留重叠区域；针数关系变化后原缝可能变为未填满，录入照留 */
+export function resizeEdges(state: AppState, longLen: number, shortLen: number): void {
+  const nextLong = createEdge(Math.max(1, longLen));
+  const nextShort = createEdge(Math.max(1, shortLen));
+  for (let i = 0; i < Math.min(nextLong.length, state.long.length); i++) {
+    nextLong[i] = { ...state.long[i] };
   }
-  state.rows = rows;
-  state.cols = cols;
-  state.grid = next;
-  state.actual = Array.from({ length: rows }, (_, r) => state.actual[r] ?? null);
-  state.drafts = Array.from({ length: rows }, (_, r) => state.drafts[r] ?? []);
+  for (let i = 0; i < Math.min(nextShort.length, state.short.length); i++) {
+    nextShort[i] = { ...state.short[i] };
+  }
+  state.longLen = nextLong.length;
+  state.shortLen = nextShort.length;
+  state.long = nextLong;
+  state.short = nextShort;
 }
 
-export function toggleCell(state: AppState, r: number, c: number): void {
-  state.grid[r][c] = (1 - state.grid[r][c]) as Cell;
+export function toggleColor(edge: Edge, index: number): void {
+  const needle = edge[index];
+  needle.color = (1 - needle.color) as Color;
 }
 
-export function setLimit(state: AppState, limit: number): void {
-  state.limit = limit;
+export function toggleHung(edge: Edge, index: number): void {
+  const needle = edge[index];
+  needle.hung = !needle.hung;
 }
 
-/** 已登记行数：actual 中前导非空段长度 */
-export function registeredCount(state: AppState): number {
-  let n = 0;
-  while (n < state.actual.length && state.actual[n] !== null) n++;
-  return n;
-}
-
-/** 登记下一行（必须紧接已登记行）；返回是否成功 */
-export function registerRow(state: AppState, rowIndex: number): boolean {
-  if (rowIndex !== registeredCount(state)) return false;
-  state.actual[rowIndex] = [...state.drafts[rowIndex]].sort((a, b) => a - b);
+/** 追加一个缝组；长边针不够时拒绝（原缝录入始终保持针数不超） */
+export function appendGroup(state: AppState, kind: GroupKind): boolean {
+  const used = state.seamKinds.reduce((sum, k) => sum + k, 0);
+  if (
+    state.seamKinds.length >= state.shortLen ||
+    used + kind > state.longLen
+  ) {
+    return false;
+  }
+  state.seamKinds.push(kind);
   return true;
 }
 
-/** 修改已登记行的实挂用于更正；后续实挂原样保留 */
-export function updateActual(state: AppState, rowIndex: number, hooks: number[]): void {
-  if (state.actual[rowIndex] === null) return;
-  state.actual[rowIndex] = [...hooks].sort((a, b) => a - b);
+/** 撤掉最后录入的一组 */
+export function popGroup(state: AppState): void {
+  state.seamKinds.pop();
 }
 
-export function toggleDraft(state: AppState, rowIndex: number, column: number): void {
-  const draft = state.drafts[rowIndex];
-  const at = draft.indexOf(column);
-  if (at >= 0) draft.splice(at, 1);
-  else {
-    draft.push(column);
-    draft.sort((a, b) => a - b);
-  }
+/** 清空原缝录入（针位数据保留） */
+export function clearSeam(state: AppState): void {
+  state.seamKinds = [];
 }
 
-/** 撤下全部实挂，重新开始登记（格图与上限保留） */
-export function clearActual(state: AppState): void {
-  state.actual = Array(state.rows).fill(null);
-  state.drafts = Array.from({ length: state.rows }, () => []);
+export function loadDemo(state: AppState, demo: AppState): void {
+  state.longLen = demo.longLen;
+  state.shortLen = demo.shortLen;
+  state.long = demo.long.map((n) => ({ ...n }));
+  state.short = demo.short.map((n) => ({ ...n }));
+  state.seamKinds = [...demo.seamKinds];
 }
 
 export interface Derived {
-  models: ReturnType<typeof buildGridModels>;
-  /** 全图建议（含固定实挂前缀）；不可行时 plans 为 null */
-  solve: SolveResult;
-  /** 按实挂核对整图的结果 */
-  check: CheckResult;
-  registered: number;
+  parsed: ReturnType<typeof parseSeam>;
+  plan: RepairPlan;
+  lengthsOk: boolean;
+  issueTexts: { index: number; text: string }[];
 }
 
+/** 更正后立即重算；seamKinds 原样传入，不被修改 */
 export function derive(state: AppState): Derived {
-  const models = buildGridModels(state.grid, state.limit);
-  const registered = registeredCount(state);
-  const result = solve(models, state.actual);
-  const check = checkActual(state.grid, models, state.actual, state.limit);
-  return { models, solve: result, check, registered };
+  const lengthsOk = lengthFeasible(state.longLen, state.shortLen);
+  const parsed = parseSeam(state.seamKinds, state.longLen, state.shortLen);
+
+  let plan: RepairPlan;
+  if (!lengthsOk) {
+    plan = {
+      status: 'incomplete',
+      check: checkSeam(state.long, state.short, parsed),
+      groupFrom: null,
+      groupTo: null,
+      longFrom: null,
+      longTo: null,
+      shortFrom: null,
+      shortTo: null,
+      removedGroups: 0,
+      rework: [],
+      reason: `针数关系不允许成缝：需满足 短边(${state.shortLen}) ≤ 长边(${state.longLen}) ≤ 2×短边(${2 * state.shortLen})。`,
+    };
+  } else {
+    plan = planRepair(state.long, state.short, state.seamKinds);
+  }
+
+  const issueTexts = describeIssue(state.long, state.short, parsed).map((d) => ({
+    index: d.index,
+    text: d.text,
+  }));
+  return { parsed, plan, lengthsOk, issueTexts };
 }

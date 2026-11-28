@@ -1,180 +1,193 @@
 import { describe, expect, it } from 'vitest';
-import { buildGridModels, buildRowModel, createGrid, runSegments } from '../src/model';
-import { checkActual, conflicts, solve } from '../src/solver';
+import {
+  edgeFromPattern,
+  groupIssues,
+  lengthFeasible,
+  parseSeam,
+  checkSeam,
+} from '../src/model';
+import { planRepair, tileSegment } from '../src/solver';
 
-/** 把 "A B A" 这样的字符串转成 0/1 行 */
-function row(pattern: string): (0 | 1)[] {
-  return [...pattern].map((ch) => (ch === 'A' ? 0 : 1)) as (0 | 1)[];
+function kindsOf(...k: (1 | 2)[]): (1 | 2)[] {
+  return [...k];
 }
 
-describe('单行挂法枚举', () => {
-  it('ABABAB、上限 0：四段浮线各自必须挂，最少 4 挂', () => {
-    const model = buildRowModel(0, row('ABABAB'), 0);
-    expect(model.legalHooks).toEqual([1, 2, 3, 4]);
-    expect(model.options[0].count).toBe(4);
-    expect(model.options.every((o) => o.count === 4)).toBe(true);
+describe('原缝解析', () => {
+  it('按每组 1/2 针顺序推出两排针位占用', () => {
+    const parsed = parseSeam(kindsOf(2, 1, 2, 1), 6, 4);
+    expect(parsed.complete).toBe(true);
+    expect(parsed.longUsed).toBe(6);
+    expect(parsed.groups.map((g) => [g.longStart, g.longEnd, g.short])).toEqual([
+      [0, 1, 0],
+      [2, 2, 1],
+      [3, 4, 2],
+      [5, 5, 3],
+    ]);
   });
 
-  it('ABABAB、上限 1：相邻异色针间浮线只跨 1 针，不挂也合规，最少 0 挂', () => {
-    const model = buildRowModel(0, row('ABABAB'), 1);
-    expect(model.options[0].hooks).toEqual([]);
-    expect(model.options[0].count).toBe(0);
+  it('针数关系变化后录入超长被截断，标记未填满且不报错', () => {
+    const parsed = parseSeam(kindsOf(2, 2, 2), 4, 3);
+    expect(parsed.complete).toBe(false);
+    expect(parsed.groups).toHaveLength(2);
+    expect(parsed.longUsed).toBe(4);
   });
 
-  it('AABBAA、上限 1：缺口跨 2 针，挂 1 针即可，列 2 或 3 二选一', () => {
-    const model = buildRowModel(0, row('AABBAA'), 1);
-    expect(model.legalHooks).toEqual([2, 3]);
-    const oneHook = model.options.filter((o) => o.count === 1);
-    expect(oneHook.map((o) => o.hooks)).toEqual([[2], [3]]);
-    expect(model.options[0].count).toBe(1);
+  it('组数不足短边针数时未填满', () => {
+    const parsed = parseSeam(kindsOf(2, 1), 6, 4);
+    expect(parsed.complete).toBe(false);
   });
 
-  it('AABBAA、上限 0：列 2、3 都必须挂', () => {
-    const model = buildRowModel(0, row('AABBAA'), 0);
-    expect(model.options[0].hooks).toEqual([2, 3]);
-  });
-
-  it('同挂点数按列号字典序排序，结果确定', () => {
-    const model = buildRowModel(0, row('AABBAA'), 1);
-    const oneHook = model.options.filter((o) => o.count === 1);
-    expect(oneHook.map((o) => o.hooks)).toEqual([[2], [3]]);
-  });
-
-  it('runSegments 的跨距 = 列号差 - 1', () => {
-    const model = buildRowModel(0, row('ABA'), 9);
-    const runA = model.runs.find((r) => r.color === 0)!;
-    expect(runA.positions).toEqual([0, 2]);
-    expect(runSegments(runA, []).map((s) => s.span)).toEqual([1]);
-    expect(runSegments(runA, [1]).map((s) => s.span)).toEqual([0, 0]);
-  });
-
-  it('纯单色行没有浮线，只有 0 挂一种挂法', () => {
-    const model = buildRowModel(0, row('AAAA'), 0);
-    expect(model.runs).toEqual([]);
-    expect(model.legalHooks).toEqual([]);
-    expect(model.options).toEqual([{ hooks: [], count: 0 }]);
+  it('针数可行性：短边 ≤ 长边 ≤ 2×短边', () => {
+    expect(lengthFeasible(6, 4)).toBe(true);
+    expect(lengthFeasible(4, 4)).toBe(true);
+    expect(lengthFeasible(8, 4)).toBe(true);
+    expect(lengthFeasible(3, 4)).toBe(false);
+    expect(lengthFeasible(9, 4)).toBe(false);
   });
 });
 
-describe('全图最小挂线求解', () => {
-  it('两行 ABA、上限 0：唯一挂点同列相撞，判定无解', () => {
-    const grid = [row('ABA'), row('ABA')];
-    const result = solve(buildGridModels(grid, 0), [null, null]);
-    expect(result.feasible).toBe(false);
-    expect(result.plans).toBeNull();
-    expect(result.blockedAtRow).toBe(1);
-    expect(result.reason).toContain('相邻行');
+describe('缝组合规核对', () => {
+  const long = edgeFromPattern('AAABBB');
+  const short = edgeFromPattern('AABB');
+
+  it('合规组没有问题', () => {
+    const parsed = parseSeam(kindsOf(2, 1, 2, 1), 6, 4);
+    const check = checkSeam(long, short, parsed);
+    expect(check.valid).toBe(true);
+    expect(check.issues).toEqual([]);
   });
 
-  it('两行 ABA、上限 1：可以不挂，最少 0 挂', () => {
-    const grid = [row('ABA'), row('ABA')];
-    const result = solve(buildGridModels(grid, 1), [null, null]);
-    expect(result.feasible).toBe(true);
-    expect(result.totalHooks).toBe(0);
+  it('并针组内异色判 color，单针异色同样判 color', () => {
+    const group = { kind: 2 as const, short: 0, longStart: 1, longEnd: 2 };
+    // long1=A long2=A, short0=A -> 同色；改成长边跨 A/B
+    const mixed = { kind: 2 as const, short: 0, longStart: 2, longEnd: 3 };
+    expect(groupIssues(long, short, group)).toEqual([]);
+    expect(groupIssues(long, short, mixed)).toContain('color');
   });
 
-  it('两行缺口互不重叠、上限 0：各挂 2 针且异列，共 4 挂', () => {
-    // 行 0：A A B B A A A —— A 浮线缺口列 2、3
-    // 行 1：A A A B B A A —— A 浮线缺口列 3、4
-    // 列 3 重叠，改判：求解器必须在重叠约束下找方案；
-    // 取真正不重叠的两行 AABBAA 与 BBB AABB 组合不便，直接用缺口 {2,3} 与 {4,5}
-    const g = [row('AABBAAAA'), row('AAAABBAA')];
-    // 行0 A 位 0,1,4,5,6,7 -> 浮线 (1,4) 缺口 {2,3}
-    // 行1 A 位 0,1,2,3,6,7 -> 浮线 (3,6) 缺口 {4,5}
-    const models = buildGridModels(g, 0);
-    const result = solve(models, [null, null]);
-    expect(result.feasible).toBe(true);
-    expect(result.totalHooks).toBe(4);
-    expect(conflicts(result.plans![0].hooks, result.plans![1].hooks)).toBe(false);
-    expect(result.plans![0].hooks).toEqual([2, 3]);
-    expect(result.plans![1].hooks).toEqual([4, 5]);
+  it('并针组三针任一实挂判 hung；单针组实挂不违规', () => {
+    const hungLong = edgeFromPattern('AAABBB', [0]);
+    const doubleGroup = { kind: 2 as const, short: 0, longStart: 0, longEnd: 1 };
+    expect(groupIssues(hungLong, short, doubleGroup)).toContain('hung');
+
+    const singleGroup = { kind: 1 as const, short: 1, longStart: 0, longEnd: 0 };
+    expect(groupIssues(hungLong, short, singleGroup)).toEqual([]);
   });
 
-  it('固定首行实挂后，只为未织行重排并避开同列', () => {
-    // 两行 ABA、上限 1：首行固定在列 1 实挂；
-    // 第二行的空挂法与 [1] 不冲突，应选 0 挂而非跟随实挂
-    const grid = [row('ABA'), row('ABA')];
-    const models = buildGridModels(grid, 1);
-    const result = solve(models, [[1], null]);
-    expect(result.feasible).toBe(true);
-    expect(result.plans![0].hooks).toEqual([1]);
-    expect(result.plans![1].hooks).toEqual([]);
-  });
+  it('checkSeam 汇总问题组序号；未填满不做合规判定', () => {
+    const hungLong = edgeFromPattern('AAABBB', [0, 3]);
+    const parsed = parseSeam(kindsOf(2, 1, 2, 1), 6, 4);
+    const check = checkSeam(hungLong, short, parsed);
+    expect(check.valid).toBe(false);
+    expect(check.badGroupIndexes).toEqual([0, 2]);
 
-  it('固定实挂本身超限时返回不可行并指出行号', () => {
-    const grid = [row('ABA'), row('ABA')];
-    const models = buildGridModels(grid, 0);
-    const result = solve(models, [[], null]); // 空挂法在 limit=0 下超限
-    expect(result.feasible).toBe(false);
-    expect(result.blockedAtRow).toBe(0);
-  });
-
-  it('三行：固定前缀后只为未织行重排', () => {
-    // 统一上限 1：行 0 ABA 固定列 1 实挂（即使空挂合规也照录），
-    // 行 1 ABA 固定为空挂；行 2 AABBAA 仍需 1 挂（缺口跨 2 针）
-    const grid = [row('ABA'), row('ABA'), row('AABBAA')];
-    const models = buildGridModels(grid, 1);
-    const result = solve(models, [[1], [], null]);
-    expect(result.feasible).toBe(true);
-    expect(result.plans![0].hooks).toEqual([1]);
-    expect(result.plans![1].hooks).toEqual([]);
-    expect(result.plans![2].count).toBe(1);
-    expect(conflicts(result.plans![1].hooks, result.plans![2].hooks)).toBe(false);
-  });
-
-  it('固定前缀导致后续行无地可挂时，撤下建议并指出受阻行', () => {
-    const grid = [row('ABA'), row('ABA')];
-    const models = buildGridModels(grid, 0);
-    const result = solve(models, [[1], null]); // 第二行只能挂列 1，与首行相撞
-    expect(result.feasible).toBe(false);
-    expect(result.blockedAtRow).toBe(1);
+    const incomplete = parseSeam(kindsOf(2), 6, 4);
+    expect(checkSeam(hungLong, short, incomplete).valid).toBe(false);
+    expect(checkSeam(hungLong, short, incomplete).issues).toEqual([]);
   });
 });
 
-describe('实挂核对', () => {
-  it('识别超限浮线：AABBAA 在 limit=0 下只挂列 2，列 3 一侧跨距为 1', () => {
-    const grid = [row('AABBAA')];
-    const models = buildGridModels(grid, 0);
-    const check = checkActual(grid, models, [[2]], 0);
-    expect(check.hasErrors).toBe(true);
-    expect(check.issues[0].overLimitSpans[0]).toMatchObject({ span: 1, limit: 0 });
+describe('段内重缝 DP（tileSegment）', () => {
+  it('单针与并针都可行时优先单针，结果确定', () => {
+    const long = edgeFromPattern('AAA');
+    const short = edgeFromPattern('AA');
+    const tile = tileSegment(long, short, 0, 2, 0, 1);
+    expect(tile.feasible).toBe(true);
+    expect(tile.groups.map((g) => g.kind)).toEqual([1, 2]);
+    expect(tile.groups[1]).toMatchObject({ shortOffset: 1, longStartOffset: 1, longEndOffset: 2 });
   });
 
-  it('挂在同色针列上属于非法挂点', () => {
-    const grid = [row('ABA')];
-    const models = buildGridModels(grid, 1);
-    const check = checkActual(grid, models, [[0]], 1);
-    expect(check.issues[0].illegalHooks).toEqual([0]);
+  it('实挂把并针全部封死、针数又要求并针时无解', () => {
+    const long = edgeFromPattern('AAA', [1]);
+    const short = edgeFromPattern('AA');
+    const tile = tileSegment(long, short, 0, 2, 0, 1);
+    expect(tile.feasible).toBe(false);
   });
 
-  it('相邻行同列实挂被标记为相邻行冲突，但实挂数据原样保留', () => {
-    const grid = [row('ABA'), row('ABA')];
-    const models = buildGridModels(grid, 1);
-    const actual: (number[] | null)[] = [[1], [1]];
-    const check = checkActual(grid, models, actual, 1);
-    expect(check.adjacencyConflicts).toEqual([{ rowIndex: 1, column: 1 }]);
-    expect(actual).toEqual([[1], [1]]);
+  it('同色单针即使实挂仍可成缝', () => {
+    const long = edgeFromPattern('AA', [0, 1]);
+    const short = edgeFromPattern('AA');
+    const tile = tileSegment(long, short, 0, 1, 0, 1);
+    expect(tile.feasible).toBe(true);
+    expect(tile.groups.map((g) => g.kind)).toEqual([1, 1]);
   });
 
-  it('全部合规时无错误', () => {
-    const grid = [row('ABA'), row('ABA')];
-    const models = buildGridModels(grid, 1);
-    const check = checkActual(grid, models, [[1], []], 1);
-    expect(check.hasErrors).toBe(false);
+  it('颜色不匹配导致无解', () => {
+    const long = edgeFromPattern('AB');
+    const short = edgeFromPattern('AA');
+    expect(tileSegment(long, short, 0, 1, 0, 1).feasible).toBe(false);
+  });
+
+  it('针数关系不允许成缝直接拒绝', () => {
+    const long = edgeFromPattern('AAAAA');
+    const short = edgeFromPattern('AA');
+    expect(tileSegment(long, short, 0, 4, 0, 1).feasible).toBe(false);
+  });
+
+  it('局部区间偏移正确（返修窗口 [0,1]）', () => {
+    const long = edgeFromPattern('AAABBB', [0]);
+    const short = edgeFromPattern('AABB');
+    const tile = tileSegment(long, short, 0, 2, 0, 1);
+    expect(tile.feasible).toBe(true);
+    expect(tile.groups.map((g) => g.kind)).toEqual([1, 2]);
+    expect(tile.groups[0]).toMatchObject({ shortOffset: 0, longStartOffset: 0, longEndOffset: 0 });
+    expect(tile.groups[1]).toMatchObject({ shortOffset: 1, longStartOffset: 1, longEndOffset: 2 });
   });
 });
 
-describe('空图与边界', () => {
-  it('空模型序列直接可行', () => {
-    expect(solve([], []).feasible).toBe(true);
+describe('最小拆段返修（planRepair）', () => {
+  it('原缝合规：提示无需拆，不给方案', () => {
+    const long = edgeFromPattern('AAABBB');
+    const short = edgeFromPattern('AABB');
+    const kinds = kindsOf(2, 1, 2, 1);
+    const plan = planRepair(long, short, kinds);
+    expect(plan.status).toBe('compliant');
+    expect(plan.removedGroups).toBe(0);
+    expect(plan.rework).toEqual([]);
+    expect(kinds).toEqual([2, 1, 2, 1]); // 原缝录入只读
   });
 
-  it('8 行 10 针满规模求解可正常返回', () => {
-    const grid = createGrid(8, 10);
-    grid.forEach((r, i) => r.forEach((_, c) => (r[c] = (c + i) % 2 === 0 ? 0 : 1)));
-    const models = buildGridModels(grid, 1);
-    const result = solve(models, Array(8).fill(null));
-    expect(result.feasible).toBe(true);
-    expect(result.plans).toHaveLength(8);
+  it('局部返修：并针压住挂线，拆 2 组即可，段外照旧', () => {
+    const long = edgeFromPattern('AAABBB', [0]);
+    const short = edgeFromPattern('AABB');
+    const kinds = kindsOf(2, 1, 2, 1);
+    const plan = planRepair(long, short, kinds);
+    expect(plan.status).toBe('repairable');
+    expect(plan.removedGroups).toBe(2);
+    expect(plan.groupFrom).toBe(0);
+    expect(plan.groupTo).toBe(1);
+    expect([plan.longFrom, plan.longTo]).toEqual([0, 2]);
+    expect([plan.shortFrom, plan.shortTo]).toEqual([0, 1]);
+    expect(plan.rework.map((g) => g.kind)).toEqual([1, 2]);
+    expect(plan.rework[1]).toMatchObject({ short: 1, longStart: 1, longEnd: 2 });
+    // 原缝法不被改写
+    expect(kinds).toEqual([2, 1, 2, 1]);
+  });
+
+  it('两个分离问题组：窗口必须横跨，取到可行的最窄窗口（整段 4 组）', () => {
+    const long = edgeFromPattern('AAABBB', [0, 3]);
+    const short = edgeFromPattern('AABB');
+    const plan = planRepair(long, short, kindsOf(2, 1, 2, 1));
+    expect(plan.status).toBe('repairable');
+    expect(plan.removedGroups).toBe(4);
+    expect(plan.rework.map((g) => g.kind)).toEqual([1, 2, 1, 2]);
+  });
+
+  it('整条也无法重缝：无解并撤回方案', () => {
+    const long = edgeFromPattern('AAAAAA');
+    const short = edgeFromPattern('AAAB'); // 末针 B 在长边找不到同色
+    const plan = planRepair(long, short, kindsOf(2, 1, 2, 1));
+    expect(plan.status).toBe('nosolution');
+    expect(plan.rework).toEqual([]);
+    expect(plan.removedGroups).toBe(0);
+    expect(plan.reason).toContain('撤下');
+  });
+
+  it('原缝未填满：incomplete，不出方案', () => {
+    const long = edgeFromPattern('AAABBB');
+    const short = edgeFromPattern('AABB');
+    const plan = planRepair(long, short, kindsOf(2, 1));
+    expect(plan.status).toBe('incomplete');
+    expect(plan.rework).toEqual([]);
   });
 });

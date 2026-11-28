@@ -2,7 +2,6 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { start } from '../src/app';
 
-/** 在真实 DOM 上跑一遍关键操作：格图编辑、求解、逐行登记、实挂核对、无解撤建议 */
 describe('网页端到端操作（jsdom）', () => {
   beforeEach(() => {
     document.body.innerHTML = '<div id="app"></div>';
@@ -16,10 +15,29 @@ describe('网页端到端操作（jsdom）', () => {
     return el;
   }
 
-  function rect(row: number, col: number): SVGRectElement {
-    const el = document.querySelector<SVGRectElement>(`rect[data-row="${row}"][data-col="${col}"]`);
-    if (!el) throw new Error(`缺少方格 ${row},${col}`);
+  function $all(selector: string): HTMLElement[] {
+    return [...document.querySelectorAll<HTMLElement>(selector)];
+  }
+
+  function rect(edge: 'long' | 'short', index: number): SVGRectElement {
+    const el = document.querySelector<SVGRectElement>(
+      `rect.cell[data-edge="${edge}"][data-index="${index}"]`,
+    );
+    if (!el) throw new Error(`缺少针位 ${edge}[${index}]`);
     return el;
+  }
+
+  function originalChart(): SVGSVGElement {
+    const el = document.querySelector<SVGSVGElement>('.seam-chart');
+    if (!el) throw new Error('缺少接缝图');
+    return el;
+  }
+
+  function clickButton(action: string, kind?: string): void {
+    const selector = kind
+      ? `[data-action="${action}"][data-kind="${kind}"]`
+      : `[data-action="${action}"]`;
+    $(selector).click();
   }
 
   function setNumber(action: string, value: number): void {
@@ -28,112 +46,106 @@ describe('网页端到端操作（jsdom）', () => {
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
-  function clickButton(action: string, row?: number): void {
-    const selector =
-      row === undefined
-        ? `[data-action="${action}"]`
-        : `[data-action="${action}"][data-row="${row}"]`;
-    $(selector).click();
-  }
-
-  function hookCheckbox(row: number, col: number): HTMLInputElement {
-    return document.querySelector<HTMLInputElement>(
-      `input[data-action="hook"][data-row="${row}"][data-col="${col}"]`,
-    )!;
-  }
-
-  it('初始渲染：8 行限制、默认 4x6 格图、建议横幅存在', () => {
-    expect($('h1').textContent).toContain('双色平织挂线图');
-    expect(document.querySelectorAll('rect.cell').length).toBe(24);
-    expect($('.banner-ok').textContent).toContain('挂点');
+  it('初始渲染：合规横幅、两排共 10 个针位、原缝 4 组', () => {
+    expect($('h1').textContent).toContain('接缝返修');
+    expect($all('rect.cell').length).toBe(10);
+    expect($('.banner-ok').textContent).toContain('无需拆');
+    expect($all('.seam-table tbody tr').length).toBe(4);
   });
 
-  it('点击方格切换颜色并触发重新求解；改尺寸后格图数量变化', () => {
-    const before = rect(0, 0).getAttribute('class');
-    rect(0, 0).dispatchEvent(new Event('click', { bubbles: true }));
-    const after = rect(0, 1).getAttribute('class');
-    void after;
-    expect(rect(0, 0).getAttribute('class')).not.toBe(before);
+  it('点针位切换颜色、Shift+点切换实挂，并立即重算', () => {
+    clickButton('demo-local');
+    // 局部返修演示：初始有 1 个实挂点、1 个违规组（只数原缝图，重缝图不重复统计）
+    expect(originalChart().querySelectorAll('.hung-dot').length).toBe(1);
+    expect(originalChart().querySelectorAll('.bracket-bad').length).toBe(1);
 
-    setNumber('rows', 2);
-    setNumber('cols', 4);
-    expect(document.querySelectorAll('rect.cell').length).toBe(8);
+    // Shift+点击取消长边第 1 针实挂 -> 原缝合规
+    rect('long', 0).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    expect(originalChart().querySelectorAll('.hung-dot').length).toBe(0);
+    expect($('.banner-ok').textContent).toContain('无需拆');
+    expect(originalChart().querySelectorAll('.bracket-bad').length).toBe(0);
+
+    // 普通点击改色：长边第 1 针 A -> B，制造组内异色
+    rect('long', 0).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(originalChart().querySelectorAll('.bracket-bad').length).toBeGreaterThan(0);
+    expect($('.banner-warn, .banner-error').textContent).toContain('异色');
   });
 
-  it('录入 ABA 两行、上限 0：提示无解并撤下建议，实挂区仍可操作', () => {
-    setNumber('rows', 2);
-    setNumber('cols', 3);
-    // 点出 ABA / ABA（默认全 A，点中间列）
-    rect(0, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    rect(1, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    setNumber('limit', 0);
+  it('局部返修操作链：载入演示 -> 给出最少拆 2 组方案与重缝配法', () => {
+    clickButton('demo-local');
+    const banner = $('.banner-ok').textContent!;
+    expect(banner).toContain('拆 2 组');
+    expect(banner).toContain('长边第 1–3 针');
+    expect(banner).toContain('短边第 1–2 针');
+
+    // 返修方案卡：起止针 + 重缝表，第一组改为单针
+    const planCard = $('.card-rework');
+    expect(planCard.textContent).toContain('长边拆缝');
+    const reworkKinds = $all('.rework-table tbody tr td:nth-child(2)').map((td) => td.textContent);
+    expect(reworkKinds).toEqual(['单针', '并针']);
+    // 两张图：原缝 + 重缝，重缝图蓝括号
+    expect($all('.bracket-rework').length).toBe(2);
+  });
+
+  it('更正后无解操作链：改短边颜色 -> 无解并撤下旧方案，再改回即恢复', () => {
+    clickButton('demo-local');
+    expect($('.card-rework')).toBeTruthy();
+
+    // 短边第 3 针 A -> B，所有窗口都无法同色配缝
+    rect('short', 2).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
     expect($('.banner-error').textContent).toContain('无解');
-    expect(document.querySelectorAll('.hook-suggest').length).toBe(0);
-    // 第一行的挂点勾选仍可用（实挂照录流程不被无解阻断）
-    expect(hookCheckbox(0, 1).disabled).toBe(false);
+    expect(document.querySelector('.card-rework')).toBeNull();
+    expect($all('.bracket-rework').length).toBe(0);
+    // 原缝录入仍在、问题组被标出，供织手核对更正
+    expect($all('.seam-table tbody tr').length).toBe(4);
+    expect($all('.row-bad').length).toBeGreaterThan(0);
+
+    // 更正回 A：返修方案立即恢复
+    rect('short', 2).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect($('.banner-ok').textContent).toContain('拆 2 组');
+    expect($('.card-rework')).toBeTruthy();
   });
 
-  it('逐行登记：与建议不同也照录，登记后下一行解锁，核对标记同列冲突', () => {
-    setNumber('rows', 2);
-    setNumber('cols', 3);
-    rect(0, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    rect(1, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    setNumber('limit', 1);
+  it('原缝录入：逐组追加、撤最后一组、清空；录入照留且驱动核对', () => {
+    clickButton('reset-all');
+    // 默认样例有 4 组，先清空
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    clickButton('clear-seam');
+    expect($all('.seam-table tbody tr').length).toBe(1); // 占位行
+    expect($('.tag-bad').textContent).toContain('未填满');
 
-    // 第一行勾选列 1（建议是 0 挂，属于“与建议不同”）并登记
-    hookCheckbox(0, 1).click();
-    expect($('.diff-tag').textContent).toContain('与建议不同');
-    clickButton('register', 0);
+    // 录 2,1,2,1
+    clickButton('add', '2');
+    clickButton('add', '1');
+    clickButton('add', '2');
+    expect($all('.seam-table tbody tr').length).toBe(3);
+    clickButton('add', '1');
+    expect($('.tag-ok').textContent).toContain('填满');
+    expect($('.banner-ok').textContent).toContain('无需拆');
 
-    // 第一行变为实挂实心圆，第二行解锁
-    expect(document.querySelectorAll('.hook-actual').length).toBe(1);
-    expect(hookCheckbox(1, 1).disabled).toBe(false);
-
-    // 第二行也挂列 1 并登记 -> 相邻行同列冲突警告
-    hookCheckbox(1, 1).click();
-    clickButton('register', 1);
-    expect($('.banner-warn').textContent).toContain('同列挂线');
-    expect(document.querySelectorAll('.hook-bad').length).toBeGreaterThan(0);
+    // 撤最后一组后回到未填满
+    clickButton('pop');
+    expect($('.tag-bad').textContent).toContain('未填满');
   });
 
-  it('更正已登记实挂后核对即时刷新；撤下实挂恢复全图建议', () => {
-    setNumber('rows', 2);
-    setNumber('cols', 3);
-    rect(0, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    rect(1, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    setNumber('limit', 1);
-    hookCheckbox(0, 1).click();
-    clickButton('register', 0);
-    hookCheckbox(1, 1).click();
-    clickButton('register', 1);
-    expect(document.querySelectorAll('.banner-warn').length).toBe(1);
-
-    // 取消第二行列 1 的实挂 -> 冲突消失
-    hookCheckbox(1, 1).click();
-    expect(document.querySelectorAll('.banner-warn').length).toBe(0);
-
-    // 撤下全部实挂（绕过 confirm）
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    clickButton('reset-actual');
-    expect(confirmSpy).toHaveBeenCalled();
-    expect(document.querySelectorAll('.hook-actual').length).toBe(0);
-    expect($('.banner-ok')).toBeTruthy();
+  it('针数关系非法时给警告，恢复后重新出方案', () => {
+    setNumber('long-len', 9);
+    expect($('.banner-warn').textContent).toContain('针数');
+    setNumber('long-len', 6);
+    expect($('.banner-ok').textContent).toContain('无需拆');
   });
 
-  it('状态写入 localStorage，重新挂载后恢复', async () => {
-    setNumber('rows', 2);
-    setNumber('cols', 3);
-    rect(0, 1).dispatchEvent(new Event('click', { bubbles: true }));
-    setNumber('limit', 2);
-    const saved = JSON.parse(localStorage.getItem('two-color-weave-planner:v1')!);
-    expect(saved.limit).toBe(2);
-    expect(saved.grid[0][1]).toBe(1);
+  it('无解演示按钮直接进入 nosolution；状态写入 localStorage 并可恢复', () => {
+    clickButton('demo-none');
+    expect($('.banner-error').textContent).toContain('无解');
+    const saved = JSON.parse(localStorage.getItem('seam-repair-planner:v1')!);
+    expect(saved.seamKinds).toEqual([2, 1, 2, 1]);
+    expect(saved.long.filter((n: { hung: boolean }) => n.hung)).toHaveLength(1);
+    expect(saved.short[3].color).toBe(1);
 
-    // 重新挂载：清空 app 再 start，应从 localStorage 恢复
     document.body.innerHTML = '<div id="app"></div>';
     start();
-    const limitInput = document.querySelector<HTMLInputElement>('input[data-action="limit"]')!;
-    expect(Number(limitInput.value)).toBe(2);
-    expect(document.querySelectorAll('rect.cell').length).toBe(6);
+    expect($('.banner-error').textContent).toContain('无解');
   });
 });
